@@ -23,6 +23,11 @@ print(f"Using hardware accelerator: {device}")
 # (harmless on cpu, nice little speedup on the T4)
 torch.backends.cudnn.benchmark = True
 
+# a collapsed policy (entropy 0) pushes softmax probabilities below float32's normal range (~1e-38).
+# CPUs crawl on those "denormal" numbers -> the laptop's dead lr=1.28e-2 runs slowed to 40-90 s/update.
+# flushing them to zero changes nothing a healthy run can see (no-op on the GPU)
+torch.set_flush_denormal(True)
+
 def resolve_path(filename):
     # prefer checkpoints/<name>, fall back to cwd (handy for flat Colab uploads)
     ckpt_path = os.path.join("checkpoints", filename)
@@ -601,6 +606,11 @@ if __name__ == "__main__":
     # first. s275 last since it's ~the default starter, which Week 8 already ran
     WARM_STARTS = [225, 0, 250, 275]
 
+    # log-scale warm starts: starting accuracy (%) -> the BC step closest to it (assets/ladder_probe.json).
+    # s175 for 12%, not s200: same accuracy, but s200 stops on the wrong cell 20% of the time, and that
+    # failure mode favors GRPO. both ends run first, so a dropped Colab session still spans the range
+    LOG_WARM_STARTS = {3: 100, 75: 1300, 12: 175, 50: 320, 6: 125, 25: 245}
+
     # laptop grid, lr x4 apart from "dead by update 50" down to "too small to move in 400 updates".
     # crash end first: those runs die early, so they're cheap and sure to finish. stall end last: every
     # one goes the full 400 updates, and if the night runs short the lowest lr is the one to lose
@@ -626,6 +636,18 @@ if __name__ == "__main__":
         "warmstart_v1": dict(common={"TOTAL_UPDATES": 5000, "GROUP_SIZE": 32, "BATCH_SIZE": 32},
                              runs=[{"ALGORITHM": a, "STARTER": f"maze_CNN_s{s}.pth"}
                                    for s, a in itertools.product(WARM_STARTS, ALGOS)]),
+
+        # B2. final performance vs starting accuracy, on a log scale. one 5000-update run gives both budgets:
+        # no lr schedule, so its first 1000 updates ARE a 1000-update run
+        "warmstart_log_v1": dict(common={"TOTAL_UPDATES": 5000, "GROUP_SIZE": 32, "BATCH_SIZE": 32},
+                                 runs=[{"ALGORITHM": a, "STARTER": f"maze_CNN_s{s}.pth"}
+                                       for s, a in itertools.product(LOG_WARM_STARTS.values(), ALGOS)]),
+        # B3. laptop backup for B2: same rungs, 1000 updates at 256 rollouts/update. smaller batch than B2,
+        # so compare it with itself, not with the Colab curves
+        "warmstart_log_cpu": dict(common={**PILOT, "TOTAL_UPDATES": 1000, "GROUP_SIZE": 32, "BATCH_SIZE": 8},
+                                  runs=[{"ALGORITHM": a, "STARTER": f"maze_CNN_s{s}.pth"}
+                                        for s, a in itertools.product(LOG_WARM_STARTS.values(), ALGOS)]),
+        
         # C. the crash edge at full scale, 3 seeds -> a collapse RATE, not one coin flip.
         # the pilot put GRPO's edge at 3.2e-3 (2 of 3 seeds) and MaxRL's at 6.4e-3
         "lr_edge_v1": dict(common={"TOTAL_UPDATES": 3000, "GROUP_SIZE": 32, "BATCH_SIZE": 32}, seeds=[0, 1, 2],
@@ -644,7 +666,7 @@ if __name__ == "__main__":
         # ~2 min on the laptop: checks the names, the training loop and the crash path before committing hours
         "smoke": dict(common={"TOTAL_UPDATES": 60, "EVAL_INTERVAL": 30, "NUM_VAL_MAZES": 10,
                               "GROUP_SIZE": 4, "BATCH_SIZE": 8, "TAG": "smoke"},
-                      runs=[{"ALGORITHM": a} for a in ALGOS]
+                      runs=[{"ALGORITHM": a, "STARTER": "maze_CNN_s100.pth"} for a in ALGOS]
                            + [{"ALGORITHM": "GRPO", "LEARNING_RATE": 1.28e-2}]),
     }
 

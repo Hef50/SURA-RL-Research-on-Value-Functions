@@ -74,8 +74,7 @@ def collect_expert_data(num_mazes, D, encoding_fn, max_steps=60, use_timestep=Tr
 
 def train_behavioral_cloning():
     D = 8
-    # 15 epochs is solid balance for small grids
-    EPOCHS = 3
+    EPOCHS = 15 # 3 epochs tops out near 64% mean@1, and the warm-start sweep needs a 75% rung
     BATCH_SIZE = 32 # efficient batch without overloading mem
     HIDDEN_DIM = 128 # should be enough to learn parmaeters
     LEARNING_RATE = 0.001
@@ -165,7 +164,9 @@ def train_behavioral_cloning():
             optimizer.step()
             global_step += 1 # incremented bc optimizer step is incremented above
 
-            if global_step % 50 == 0:
+            # ladder rung: every 5 steps while quality moves fast (~3% -> ~50% mean@1 between s100 and s325),
+            # every 100 after that where it creeps. saving doesn't touch the RNG, so s300 stays the same starter
+            if (global_step % 5 == 0 and 90 <= global_step <= 335) or global_step % 100 == 0:
                 import os
                 _dir = "checkpoints" if os.path.isdir("checkpoints") else "."
                 torch.save(model.state_dict(), os.path.join(_dir, f"maze_CNN_s{global_step}.pth"))
