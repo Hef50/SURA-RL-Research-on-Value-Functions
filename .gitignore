@@ -4,3 +4,7 @@ wandb
 .env.local
 __pycache__
 MASTER_CONTEXT.md
+week9_analysis/
+plot_warmstart.py
+checkpoints
+assets/warmstart_log.png
