@@ -38,6 +38,13 @@ N = int(os.environ.get("N", 256))                              # rollouts per up
 POLICY_LR, ENT_COEF, FLOOR = 5e-5, 0.01, 1 / 32                # FLOOR only limits V in the denominator
 CRITIC_LR = float(os.environ.get("CRITIC_LR", 3e-3)) # 60x the policy's, the best one in the frozen-policy test
 VALUE_LOSS = os.environ.get("VALUE_LOSS", "bce") # "bce" or "mse", how the critic is trained
+
+# TWO EXTRA MODIFICATIONS to MaxRL
+# BLEND_M -> how many "pretend rollouts" the critic's V counts for when it's blended with the group's success count
+BLEND_M = float(os.environ.get("BLEND_M", 4))
+# PRETRAIN -> critic-only updates on the frozen starting policy before the policy starts training (0 = off)
+PRETRAIN = int(os.environ.get("PRETRAIN", 0))
+
 STARTS = [int(s) for s in os.environ.get("STARTS", "100,245").split(",")]    # checkpoints: s100 = 3%, s245 = 25%, s320 = 50%
 SEEDS = [int(s) for s in os.environ.get("SEEDS", "0,1").split(",")]
 # how many updates each run gets, per starting checkpoint. weaker starts get more bc they learn slower
@@ -56,12 +63,17 @@ dev = torch.device("cuda" if torch.cuda.is_available() else "cpu") # GPU on Cola
 METHODS = {
     "maxrl_G32":     (32, False, None, None),     # MaxRL as it is run today
     "maxrl_G8":      (8, False, None, None),      # smaller groups, no critic
+    "rloo_G8":       (8, False, None, None),      # r - success rate of the other 7 rollouts in the group
+    "grpo_G8":       (8, False, None, None),      # (r - group mean) / group std
     "reinforce":     (1, False, 0.0, 0.0),        # r
     "r-V":           (1, True, 1.0, 0.0),         # REINFORCE with the critic as baseline
     "r/V":           (1, True, 0.0, 1.0),         # MaxRL weight from the critic, no baseline
-    "(r-V)/V":       (1, True, 1.0, 1.0),         # MaxRL weight from the critic, with baseline
-    "(r-V/2)/sqrtV": (1, True, 0.5, 0.5),         # half baseline, softer weight
+    # blend: groups of G like MaxRL, but divide by p_hat = (K + m*V) / (G + m) instead of K/G
+    "blend_G8":      (8, True, 0.0, 1.0),         # r / p_hat
+    "blend_G8_b":    (8, True, 1.0, 1.0),         # (r - p_hat) / p_hat
+    "blend_G4":      (4, True, 0.0, 1.0),         # same with groups of 4
 }
+
 # METHODS=<comma list> picks a subset, default = run all of them
 RUN = [m for m in os.environ.get("METHODS", ",".join(METHODS)).split(",")]
 
@@ -178,6 +190,21 @@ def train(method, start, seed, val):
             # that number gets set from the first batch below. so no warm-up phase is needed: V is a sane
             # constant from update 1 and gets sharper per maze as the critic learns
             critic.value_head.weight.zero_()           # starts as a constant, set to the first batch's success rate below
+        # pre-training: the policy is frozen, only the critic learns. one rollout on each of N fresh mazes per update
+        for p in range(PRETRAIN):
+            Mp, Sp, Gp = make_mazes(N)
+            # grad=False -> these rollouts are only labels for the critic, the policy gets no update from them
+            y = torch.from_numpy(rollout(model, Mp, Sp, Gp, False)[0].astype(np.float32)).to(dev)
+            if p == 0:
+                # same starting constant as below, just set from the first pre-training batch instead
+                p_bar = float(y.mean().clamp(0.01, 0.99))
+                with torch.no_grad():
+                    critic.value_head.bias.fill_(float(np.log(p_bar / (1 - p_bar))) if VALUE_LOSS == "bce" else p_bar)
+            raw, _ = critic_p(critic, enc(Mp, Sp, Gp))
+            c_loss = F.binary_cross_entropy_with_logits(raw, y) if VALUE_LOSS == "bce" else F.mse_loss(raw, y)
+            opt_c.zero_grad()
+            c_loss.backward()
+            opt_c.step()
     # hist = success rate of every update, curve = (update, running average of the last 100) every 10 updates
     hist, curve, t0 = [], [], time.time()
     for u in range(1, updates + 1):
@@ -187,7 +214,7 @@ def train(method, start, seed, val):
         # R: (B, G) success grid, one row per maze, one column per rollout of that maze
         R = torch.from_numpy(reached.reshape(B, G).astype(np.float32)).to(dev)
         if use_critic:
-            if u == 1:
+            if u == 1 and PRETRAIN == 0: # a pre-trained critic already has its constant, don't overwrite it
                 # set the critic's starting constant = this first batch's success rate (kept away from 0 and 1)
                 # bce: the bias is a logit, so convert p -> log(p / (1 - p)).  mse: the bias is the prediction itself
                 p_bar = float(R.mean().clamp(0.01, 0.99))
@@ -204,9 +231,25 @@ def train(method, start, seed, val):
             # note V was computed BEFORE the critic's update on this batch, so it never saw these labels
             V = V.detach()[:, None]                    # the policy update reads V as a number
             # the whole family in one line. the baseline uses the real V, only the denominator is floored
-            A = (R - kappa * V) / V.clamp(min=FLOOR) ** alpha / G
+            if method.startswith("blend"):
+                # two guesses of the same success rate: the group's count K (worth G rollouts) and the critic's V (worth BLEND_M)
+                K = R.sum(1, keepdim=True) # (B, 1) successes in each group
+                P = ((K + BLEND_M * V) / (G + BLEND_M)).clamp(min=FLOOR)
+                # MaxRL's r / K is r / (G * K/G). here K/G is swapped for the blended P, so K = 0 can't divide by zero
+                A = (R - kappa * P) / P / G
+            else:
+                A = (R - kappa * V) / V.clamp(min=FLOOR) ** alpha / G
         elif method == "reinforce":
             A = R / G # plain REINFORCE: weight = the reward, nothing else
+        elif method.startswith("rloo"):
+            K = R.sum(1, keepdim=True) # (B, 1) successes in each group
+            # leave-one-out baseline: (K - R) / (G - 1) = success rate of the OTHER rollouts on the same maze
+            A = (R - (K - R) / (G - 1)) / G
+        elif method.startswith("grpo"):
+            mu = R.mean(1, keepdim=True) # (B, 1) success rate of each group
+            # z-score inside the group. reward is 0/1 so the group's std is sqrt(mu * (1 - mu))
+            # all-fail and all-success groups have r - mu = 0, so they give no update
+            A = (R - mu) / (torch.sqrt(mu * (1 - mu)) + 1e-4) / G
         else:
             K = R.sum(1, keepdim=True) # (B, 1) successes in each group
             A = torch.where(K > 0, R / K.clamp(min=1.0), torch.zeros_like(R))      # MaxRL: r / K, silent when K = 0
@@ -239,7 +282,10 @@ def train(method, start, seed, val):
 def tag(method):
     # display name for the tables. critic methods also show the critic settings, so runs with a
     # different CRITIC_LR / VALUE_LOSS show up as their own rows
-    return method + (f" [critic lr {CRITIC_LR:g}, {VALUE_LOSS}]" if METHODS[method][1] else "")
+    if not METHODS[method][1]:
+        return method
+    extra = (f", m {BLEND_M:g}" if method.startswith("blend") else "") + (f", pre {PRETRAIN}" if PRETRAIN else "")
+    return method + f" [critic lr {CRITIC_LR:g}, {VALUE_LOSS}{extra}]"
 
 
 def fname(method, start, seed):
@@ -248,6 +294,9 @@ def fname(method, start, seed):
     # "/" and brackets can't go in file names, so (r-V)/V becomes r-VdV
     safe = method.replace("/", "d").replace("(", "").replace(")", "")
     crit = f"_clr{CRITIC_LR:g}_{VALUE_LOSS}" if METHODS[method][1] else ""
+    if METHODS[method][1]:
+        # blend weight + pre-training go in the name too, so those runs don't collide with the old ones
+        crit += (f"_m{BLEND_M:g}" if method.startswith("blend") else "") + (f"_pre{PRETRAIN}" if PRETRAIN else "")
     return os.path.join(OUT_DIR, f"run_{safe}_s{start}_seed{seed}_N{N}{crit}.json")
 
 
