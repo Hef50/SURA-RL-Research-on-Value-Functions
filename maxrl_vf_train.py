@@ -55,6 +55,10 @@ if os.environ.get("UPDATES"):
 # final exam: VAL_MAZES held-out mazes, VAL_REPS attempts each
 VAL_MAZES, VAL_REPS = int(os.environ.get("VAL_MAZES", 600)), int(os.environ.get("VAL_REPS", 16))
 dev = torch.device("cuda" if torch.cuda.is_available() else "cpu") # GPU on Colab, CPU on the laptop
+# WANDB=1 -> also log every run to Weights & Biases (off by default, the json files are still written either way)
+USE_WANDB = os.environ.get("WANDB", "0") == "1"
+if USE_WANDB:
+    import wandb
 
 # every method that gets compared
 # name: (group size G, uses critic, kappa, alpha).  advantage = (r - kappa*V) / max(V, FLOOR)^alpha
@@ -207,6 +211,11 @@ def train(method, start, seed, val):
             opt_c.step()
     # hist = success rate of every update, curve = (update, running average of the last 100) every 10 updates
     hist, curve, t0 = [], [], time.time()
+    if USE_WANDB:
+        # one W&B run per (method, start, seed). group -> all of test 3 sits together in the SURA project
+        wandb.init(project="SURA", group="vf_test3", name=f"{tag(method)}_s{start}_seed{seed}", reinit=True,
+                  config={"method": method, "start": start, "seed": seed, "N": N, "G": G, "updates": updates,
+                          "critic_lr": CRITIC_LR, "value_loss": VALUE_LOSS, "pretrain": PRETRAIN, "blend_m": BLEND_M})
     for u in range(1, updates + 1):
         M, S, Gs = make_mazes(B) # B fresh mazes this update
         # np.repeat -> each maze appears G times in a row, so the group's rollouts sit next to each other
@@ -262,6 +271,8 @@ def train(method, start, seed, val):
         hist.append(float(reached.mean()))
         if u % 10 == 0:
             curve.append((u, 100 * float(np.mean(hist[-100:]))))
+            if USE_WANDB:
+                wandb.log({"train_success_last100": curve[-1][1]}, step=u)
         if u % 100 == 0:
             print(f"    u {u:4d}/{updates} | train success (last 100) {curve[-1][1]:5.1f}% | {(time.time() - t0) / u:.2f} s/update", flush=True)
     # final exam on the held-out mazes
@@ -276,6 +287,10 @@ def train(method, start, seed, val):
         with torch.no_grad():
             v = critic_p(critic, enc(*val))[1].cpu().numpy()
         res["critic_corr"] = float(np.corrcoef(v, g.mean(1))[0, 1]) if v.std() > 1e-8 else 0.0
+    if USE_WANDB:
+        # final exam numbers go in the run's summary, so they show up as columns in the W&B runs table
+        wandb.run.summary.update({k: res[k] for k in ("mean1", "pass10", "never", "critic_corr")})
+        wandb.finish()
     return res
 
 
